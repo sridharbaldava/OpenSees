@@ -149,9 +149,42 @@ for a rectangle the split is the same too, which hid the bug.
 **Fix:** `SRC/element/surfaceLoad/SurfaceLoad.cpp` sets the Gauss points where the static
 array is defined and no longer in the constructor.
 
+## 5. OpenSeesMP: `eigen` still crashes when an existing ArpackSOE is reused (from fix 1)
+
+Found by an AI code review of fix 1, then reproduced with `tests/windows_parallel/eigen_reuse.tcl`.
+
+**Symptom:** an MP script runs a first `eigen` with a serial system, then switches to
+`system Mumps` and calls `eigen` again. At 2 ranks the second eigen aborts with heap
+corruption (`c0000374`), the same symptom as fix 1.
+
+**Root cause:** there are two defects.
+- Fix 1 set the rank and channels only where `eigen` creates a new ArpackSOE. A later `eigen`
+  with the same solver type, or an `analysis` that reuses `theEigenSOE`, keeps the existing
+  ArpackSOE, which still has `processID = -1`.
+- `ArpackSolver::solve` reallocates the ARPACK work arrays (`v`, `workd`, `resid`,
+  `eigenvectors`, ...) only when the number of modes grows, not when the problem size `n`
+  changes. After an eigen on a smaller problem, ARPACK writes past them. With only the first
+  defect fixed, the script above aborts with an access violation (`c0000005`). This is not
+  specific to MP: in a serial run, `eigen N`, then more nodes, then `eigen N` again does the
+  same.
+
+**Fix:**
+- `SRC/tcl/commands.cpp`: `setArpackParallelInfo()` gives an ArpackSOE the rank and channels
+  when the current LinearSOE is `MumpsParallelSOE` or `DistributedProfileSPDLinSOE`, and
+  clears them otherwise. It runs on every `eigen` and when `analysis` reuses an eigen SOE.
+  Only `_PARALLEL_INTERPRETERS` builds do anything.
+- `SRC/system_of_eqn/eigenSOE/ArpackSolver.{h,cpp}`: reallocate the work arrays when `n`
+  changes too (`sizeAlloc`).
+
+**Test:** `eigen_reuse.tcl` at 2 ranks gives 87.0 and 6478.12 on both ranks (3 runs out of
+3). The build before fix 5 aborts in 3 runs out of 3. It is a separate script and not part
+of `models.tcl`. A version of it that is valid at 4 ranks runs into the numberer problem
+described under "Not fixed" below.
+
 ## Files changed
 
 - `SRC/system_of_eqn/eigenSOE/ArpackSOE.h`, `ArpackSOE.cpp`
+- `SRC/system_of_eqn/eigenSOE/ArpackSolver.h`, `ArpackSolver.cpp`
 - `SRC/tcl/commands.cpp`
 - `SRC/domain/domain/partitioned/PartitionedDomain.h`, `PartitionedDomain.cpp`
 - `SRC/domain/subdomain/ShadowSubdomain.h`, `ShadowSubdomain.cpp`
@@ -187,6 +220,21 @@ Earlier result, before fixes 3 and 4:
 `build-mpi\verify\verification.md` (2026-12-18 16:37): all 7 runs (serial, sp-1/2/4,
 mp-1/2/4) PASS, and the overall result is PASS. There are no warnings in the sp/mp logs, and
 no processes are left running after the runs.
+
+## Not fixed: OpenSeesMP eigen after switching from numberer Plain to ParallelPlain
+
+Found while testing fix 5. In MP, the A2 cantilever with `numberer Plain`, `system Mumps`,
+`analysis Static`, then `numberer ParallelPlain` and `eigen 2` gives 534.8 and 15869 instead
+of 87 and 6478 at 4 ranks, with no warning. 2 ranks are correct, and so is a script that
+gives `numberer ParallelPlain` before the first `analysis`. A new `analysis Static` after
+the switch does not help. The build before fix 5 gives the same values. Not investigated
+further.
+
+## Not fixed: OpenSeesSP cannot change `system` after partitioning
+
+A second `system` command once the model is partitioned fails on the subdomains with
+`StaticDomainDecompositionAnalysis::recvSelf - failed to get the Solver`, followed by an MPI
+"Message truncated" abort or a hang. The same happens with the build before fix 5.
 
 ## Not fixed: the OpenSeesPy path
 
