@@ -83,8 +83,11 @@ summed only the P0 elements. The subdomains' element forces were never added in.
 - `PartitionedDomain`/`ShadowSubdomain`: `calculateNodalReactions(int flag)`, which now
   overrides the `Domain` virtual and carries 0/1/2 unchanged.
 - `ActorSubdomain`: call `calculateNodalReactions(msgData(1))`.
-- `PartitionedDomain::calculateNodalReactions` brings the subdomain loop back. It also adds
-  each subdomain's reaction at its external nodes to P0's copy of the node.
+- `PartitionedDomain::calculateNodalReactions` brings the subdomain loop back.
+- Each subdomain's reaction at its external nodes is added to P0's copy of the node by
+  `PartitionedDomain::addSubdomainBoundaryReactions()`, which the Tcl `reactions` command
+  calls. This first went into `calculateNodalReactions` itself; that broke reaction
+  recorders, see section 3.
 
   This does not double count. `Subdomain::addExternalNode` makes the copy with
   `Node(*node, false)`, so it has no mass and no Rayleigh term. The partitioner keeps nodal
@@ -105,6 +108,47 @@ that gathering step.
 `Element::addResistingForceToNodalReaction(int)`. It is harmless now because `Domain` skips
 subdomains, so it is left alone.
 
+## 3. OpenSeesSP: a `reaction` Node recorder aborts with "Message truncated" (from fix 2)
+
+**Symptom:** with a `recorder Node ... reaction`, OpenSeesSP at 2+ ranks aborts right after
+partitioning: `Fatal error in internal_Recv: Message truncated ... MPI_Recv(... count=4,
+MPI_INT, 1, ...)`. The `reactions` command works. Found on a 114k-node building model; the
+first version of fix 2 introduced it.
+
+**Root cause:** in `Domain::commit` P0 commits its elements before it runs its recorders, and
+its elements include the subdomains. So each subdomain commits, and runs its own copy of the
+recorder, first. That copy's `DataFileStream::write` sends its rows to P0 at once, unasked
+(`sendVector`, received later by P0's `DataFileStream::write`). P0's recorder then calls
+`calculateNodalReactions`. The first version of fix 2 sent `getNodeResponse` there and
+waited for a 4-int reply, but the first message waiting from the subdomain was the recorder
+rows.
+
+**Fix:** split the request/reply part out of `calculateNodalReactions`.
+- `PartitionedDomain::calculateNodalReactions` sends the subdomains only one-way messages
+  (compute your reactions), so it is safe from a recorder.
+- New `PartitionedDomain::addSubdomainBoundaryReactions()` holds the boundary-node loop
+  (request/reply). The Tcl `reactions` command calls it under `_PARALLEL_PROCESSING`. A
+  script command runs when the subdomains wait in their message loop with nothing pending.
+
+`reactions` + `nodeReaction` give the same values as fix 2. Reaction recorders work as they
+did before fix 2: each subdomain's copy records its own nodes and sends the rows to P0.
+
+## 4. OpenSeesSP: SurfaceLoad loads are split differently in subdomains
+
+**Symptom:** OpenSeesSP displacements and reactions differ from serial by ~1e-4 relative
+at 2+ ranks (1 rank matches) while the total load agrees. Only with SurfaceLoad elements on
+non-rectangular quads.
+
+**Root cause:** `SurfaceLoad::GsPts` (Gauss points) is a static array. It was zero at
+definition and filled in only by the full constructor. A subdomain's SurfaceLoads are made
+with the default constructor and `recvSelf`, and no SurfaceLoad is ever built with the full
+constructor in that process, so all four Gauss points stay at (0,0). Each node then gets 1/4
+of the panel load instead of the consistent share. For a flat quad the total is unchanged;
+for a rectangle the split is the same too, which hid the bug.
+
+**Fix:** `SRC/element/surfaceLoad/SurfaceLoad.cpp` sets the Gauss points where the static
+array is defined and no longer in the constructor.
+
 ## Files changed
 
 - `SRC/system_of_eqn/eigenSOE/ArpackSOE.h`, `ArpackSOE.cpp`
@@ -112,6 +156,7 @@ subdomains, so it is left alone.
 - `SRC/domain/domain/partitioned/PartitionedDomain.h`, `PartitionedDomain.cpp`
 - `SRC/domain/subdomain/ShadowSubdomain.h`, `ShadowSubdomain.cpp`
 - `SRC/domain/subdomain/ActorSubdomain.cpp`
+- `SRC/element/surfaceLoad/SurfaceLoad.cpp`
 
 ## Related test-model change (not in SRC/)
 
@@ -120,7 +165,24 @@ MP mode. Once the eigen fix let MP get past A2, plain `DisplacementControl` fail
 does not exist" on ranks that do not hold the tip node. Their scripts stopped while rank 0
 waited in `analyze`, so mp-2 hung.
 
+`models.tcl` model C adds regressions for fixes 3 and 4, both checked in all modes:
+- C1, the A1 cantilever with its base moment read through a `reaction` Node recorder
+  (closed form 10 L). Nodes along the whole length are recorded: recording node 1 alone did
+  not trigger the bug.
+- C2, a 4 x 4 plate of skewed ShellDKGQ quads under SurfaceLoad pressure, centre deflection
+  checked against serial.
+
+Against the build before fixes 3 and 4, sp-2 and sp-4 failed C1 (abort, "Message
+truncated"). In an earlier run where C1 recorded node 1 only (no abort), C2 differed from serial by 1.3e-3 (sp-2) and 5.6e-4 (sp-4).
+
 ## Result
+
+After fixes 3 and 4 (2026-12-18 18:49 build): all 7 runs PASS, C1 = 1000 and C2 within
+6e-16 of serial in every mode. The 114k-node skyline tower (ShellDKGQ/DKGT, 91k SurfaceLoads,
+73 rigid diaphragms) matches serial at sp-2 and sp-4: displacements 1.3e-15, recorder
+reactions 3.8e-15, `reactions` command 4.3e-15 (relative to the largest value).
+
+Earlier result, before fixes 3 and 4:
 
 `build-mpi\verify\verification.md` (2026-12-18 16:37): all 7 runs (serial, sp-1/2/4,
 mp-1/2/4) PASS, and the overall result is PASS. There are no warnings in the sp/mp logs, and
